@@ -15,27 +15,29 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/ikester/blinkt"
 
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/pkg/api/v1"
-	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/cache"
-
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 )
 
 const (
+	maxLEDPixels           = 8
 	defaultPodColor        = "000B87"
 	defaultStartColor      = "66FF00"
 	defaultStopColor       = "FF0000"
@@ -53,6 +55,7 @@ type blinktPodImpl struct {
 	nodename  string
 	namespace string
 
+	mu      sync.RWMutex
 	podList []*v1.Pod
 
 	resyncPeriod time.Duration
@@ -95,13 +98,6 @@ func (b *blinktPodImpl) Init(color, nodename, namespace string, stopCh <-chan st
 		return err
 	}
 
-	// external cluster config
-	// var err error
-	// config := &rest.Config{
-	// 	Host: "http://127.0.0.1:8001",
-	// 	//BearerToken: token,
-	// }
-
 	// creates the clientset
 	b.clientset, err = kubernetes.NewForConfig(config)
 	if err != nil {
@@ -119,10 +115,13 @@ func (b *blinktPodImpl) initBlinkt() {
 }
 
 func (b *blinktPodImpl) addPod(pod *v1.Pod) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	b.podList = append(b.podList, pod)
 	numPods := len(b.podList)
-	log.Println("Pod added: ", pod.Name, " Total Pods: ", numPods)
-	if numPods < 9 {
+	log.Printf("Pod added: %s/%s, Total Pods: %d", pod.Namespace, pod.Name, numPods)
+	if numPods <= maxLEDPixels {
 		color := pod.Labels["blinktColor"]
 		if color == "" {
 			color = defaultPodColor
@@ -136,6 +135,9 @@ func (b *blinktPodImpl) addPod(pod *v1.Pod) {
 }
 
 func (b *blinktPodImpl) removePod(pod *v1.Pod) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	ok, podIdx := false, 0
 	for i, p := range b.podList {
 		if p.Name == pod.Name {
@@ -145,7 +147,7 @@ func (b *blinktPodImpl) removePod(pod *v1.Pod) {
 		}
 	}
 	if !ok {
-		log.Println("Error: pod not found in list")
+		log.Printf("Warning: pod %s/%s not found in internal list", pod.Namespace, pod.Name)
 		return
 	}
 	if podIdx == len(b.podList)-1 {
@@ -154,14 +156,14 @@ func (b *blinktPodImpl) removePod(pod *v1.Pod) {
 		b.podList = append(b.podList[:podIdx], b.podList[podIdx+1:]...)
 	}
 	endIdx := len(b.podList)
-	log.Println("Pod removed: ", pod.Name, " Total Pods: ", endIdx)
-	if podIdx < 8 {
+	log.Printf("Pod removed: %s/%s, Total Pods: %d", pod.Namespace, pod.Name, endIdx)
+	if podIdx < maxLEDPixels {
 		b.bl.FlashPixel(podIdx, 2, defaultStopColor)
-		if endIdx > 8 {
-			endIdx = 8
+		if endIdx > maxLEDPixels {
+			endIdx = maxLEDPixels
 		}
-		if endIdx < 8 {
-			for pixel := endIdx; pixel < 8; pixel++ {
+		if endIdx < maxLEDPixels {
+			for pixel := endIdx; pixel < maxLEDPixels; pixel++ {
 				b.bl.SetPixel(pixel, 0, 0, 0)
 			}
 		}
@@ -180,11 +182,21 @@ func (b *blinktPodImpl) removePod(pod *v1.Pod) {
 func (b *blinktPodImpl) newResourceEventHandlerFuncs() cache.ResourceEventHandlerFuncs {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			b.addPod(obj.(*v1.Pod))
+			pod, ok := obj.(*v1.Pod)
+			if !ok {
+				log.Printf("Error: unexpected object type in AddFunc: %T", obj)
+				return
+			}
+			b.addPod(pod)
 		},
 		UpdateFunc: func(old, new interface{}) {},
 		DeleteFunc: func(obj interface{}) {
-			b.removePod(obj.(*v1.Pod))
+			pod, ok := obj.(*v1.Pod)
+			if !ok {
+				log.Printf("Error: unexpected object type in DeleteFunc: %T", obj)
+				return
+			}
+			b.removePod(pod)
 		},
 	}
 }
@@ -195,10 +207,10 @@ func (b *blinktPodImpl) StartWatchingPods() {
 	b.podStore, b.podController = cache.NewInformer(
 		&cache.ListWatch{
 			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
-				return b.clientset.CoreV1().Pods(b.namespace).List(b.listOptions)
+				return b.clientset.CoreV1().Pods(b.namespace).List(context.Background(), b.listOptions)
 			},
 			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
-				return b.clientset.CoreV1().Pods(b.namespace).Watch(b.listOptions)
+				return b.clientset.CoreV1().Pods(b.namespace).Watch(context.Background(), b.listOptions)
 			},
 		},
 		&v1.Pod{},
@@ -221,15 +233,34 @@ func main() {
 	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-signalChan
-		stopCh <- struct{}{}
+		log.Println("Received termination signal, initiating graceful shutdown")
+		select {
+		case stopCh <- struct{}{}:
+		case <-time.After(5 * time.Second):
+			log.Println("Shutdown timeout exceeded, forcing exit")
+		}
 	}()
 
-	color := os.Getenv("COLOR")
 	nodename := os.Getenv("NODE_NAME")
+	if nodename == "" {
+		log.Fatal("NODE_NAME environment variable is required")
+	}
+
 	namespace := os.Getenv("NAMESPACE")
+	if namespace == "" {
+		namespace = "default"
+		log.Println("NAMESPACE not set, using default namespace")
+	}
+
+	color := os.Getenv("COLOR")
+	if color == "" {
+		color = defaultPodColor
+		log.Printf("COLOR not set, using default color: %s", defaultPodColor)
+	}
+
 	b, err := NewBlinktK8sController(color, nodename, namespace, stopCh)
 	if err != nil {
-		panic(err.Error())
+		log.Fatalf("Failed to create controller: %v", err)
 	}
 	b.StartWatchingPods()
 }
